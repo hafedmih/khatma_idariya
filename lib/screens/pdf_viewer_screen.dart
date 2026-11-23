@@ -21,6 +21,10 @@ class PdfViewerScreen extends StatefulWidget {
   final int        initialPage;
   final String?    assetPath;
   final int?       audioNumber;
+  // رقم الثمن (1..8) — إن مُرّر، يُحتسب منه رقم الصفحة الفعلي نسبةً إلى
+  // عدد صفحات الملف الحقيقي (يختلف باختلاف نسخة المصحف ولا يساوي 8 دائماً)،
+  // بدلاً من افتراض أن كل ثمن = صفحة بنفس رقمه.
+  final int?       thumnNumber;
 
   const PdfViewerScreen({
     super.key,
@@ -31,6 +35,7 @@ class PdfViewerScreen extends StatefulWidget {
     this.initialPage = 1,
     this.assetPath,
     this.audioNumber,
+    this.thumnNumber,
   });
 
   @override
@@ -39,12 +44,21 @@ class PdfViewerScreen extends StatefulWidget {
 
 class _PdfViewerScreenState extends State<PdfViewerScreen> {
   // ── PDF ────────────────────────────────────────────────
-  late final PdfController _pdfCtrl;
+  PdfController? _pdfCtrl;
   bool _loading    = true;
   int  _pageCount  = 0;
   int  _currentPage = 1;
+  bool _medina     = false; // مصحف المدينة بدل العثماني (للأحزاب فقط)
+  bool _needsMushafChoice = false; // أول مرة فقط: عرض شاشة اختيار المصحف قبل فتح الحزب
 
-  String get _assetPath => widget.assetPath ?? 'assets/pdf/${widget.hizbNumber}.pdf';
+  String get _assetPath {
+    if (widget.assetPath != null) return widget.assetPath!;
+    if (_medina) {
+      return 'assets/hizb_pdfs/Hizb_${widget.hizbNumber.toString().padLeft(2, '0')}.pdf';
+    }
+    return 'assets/pdf/${widget.hizbNumber}.pdf';
+  }
+
   int    get _track     => widget.audioNumber ?? widget.hizbNumber;
 
   // ── Audio (just_audio — Supabase / محلي) ───────────────
@@ -117,6 +131,63 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     if (_isHizb) _setupAudio();
   }
 
+  Future<void> _initPdf() async {
+    if (widget.assetPath == null) {
+      final chosen = await AppPrefs.hasChosenMushaf();
+      if (!mounted) return;
+      if (!chosen) {
+        setState(() { _needsMushafChoice = true; _loading = false; });
+        return; // ننتظر اختيار المستخدم قبل تحميل أي PDF
+      }
+      _medina = await AppPrefs.useMedinaMushaf();
+      if (!mounted) return;
+    }
+    _loadPdfController();
+  }
+
+  void _loadPdfController() {
+    _currentPage = widget.initialPage;
+    setState(() {
+      _needsMushafChoice = false;
+      _loading = true;
+      _pdfCtrl = PdfController(
+        document:    PdfDocument.openAsset(_assetPath),
+        initialPage: widget.initialPage,
+      );
+    });
+  }
+
+  // يحوّل رقم الثمن (1..8) إلى رقم الصفحة الفعلي في الملف الحالي، نسبةً إلى
+  // إجمالي صفحاته الحقيقي — لا يفترض أن الحزب دائماً 8 صفحات (مصحف المدينة قد يتجاوزها)
+  int _resolveThumnPage(int pageCount) {
+    final t = widget.thumnNumber;
+    if (t == null) return widget.initialPage;
+    final page = ((t - 1) * pageCount / 8).floor() + 1;
+    return page.clamp(1, pageCount);
+  }
+
+  void _onDocumentLoaded(PdfDocument doc) {
+    setState(() {
+      _pageCount = doc.pagesCount;
+      _loading   = false;
+    });
+    if (widget.thumnNumber == null) return;
+    final target = _resolveThumnPage(doc.pagesCount);
+    if (target == _currentPage) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _pdfCtrl?.jumpToPage(target);
+      setState(() => _currentPage = target);
+    });
+  }
+
+  Future<void> _chooseMushaf(bool medina) async {
+    await AppPrefs.setUseMedinaMushaf(medina);
+    _medina = medina;
+    if (!mounted) return;
+    _loadPdfController();
+  }
+
   void _onPosition(Duration pos) {
     if (!_hasPageTimes || !_player.playing) return;
     final curStart  = _secForPage(_currentPage);
@@ -133,14 +204,6 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       _suppressSeekOnce = true;
       _goToPage(_currentPage + 1);
     }
-  }
-
-  void _initPdf() {
-    _currentPage = widget.initialPage;
-    _pdfCtrl = PdfController(
-      document:    PdfDocument.openAsset(_assetPath),
-      initialPage: widget.initialPage,
-    );
   }
 
   // تهيئة التلاوة: محلي → Supabase → يوتيوب WebView خفي
@@ -335,7 +398,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   void _goToPage(int page) {
     if (page < 1) return;
     if (_pageCount > 0 && page > _pageCount) return;
-    _pdfCtrl.animateToPage(page,
+    _pdfCtrl?.animateToPage(page,
         duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
   }
 
@@ -419,7 +482,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   void dispose() {
     _posSub?.cancel();
     _player.dispose();
-    _pdfCtrl.dispose();
+    _pdfCtrl?.dispose();
     super.dispose();
   }
 
@@ -434,27 +497,28 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     final body = Column(
       children: [
         Expanded(
-          child: PdfView(
-            controller: _pdfCtrl,
-            scrollDirection: Axis.horizontal,
-            onPageChanged: _onPageChanged,
-            onDocumentLoaded: (doc) => setState(() {
-              _pageCount = doc.pagesCount;
-              _loading   = false;
-            }),
-            onDocumentError: (_) => setState(() => _loading = false),
-            builders: PdfViewBuilders<DefaultBuilderOptions>(
-              options: const DefaultBuilderOptions(),
-              documentLoaderBuilder: (_) => const Center(
-                child: CircularProgressIndicator(color: AppTheme.primary),
-              ),
-              pageLoaderBuilder: (_) => const Center(
-                child: CircularProgressIndicator(color: AppTheme.primary),
-              ),
-            ),
-          ),
+          child: _needsMushafChoice
+              ? _MushafChoice(onChoose: _chooseMushaf)
+              : _pdfCtrl == null
+              ? const Center(child: CircularProgressIndicator(color: AppTheme.primary))
+              : PdfView(
+                  controller: _pdfCtrl!,
+                  scrollDirection: Axis.horizontal,
+                  onPageChanged: _onPageChanged,
+                  onDocumentLoaded: _onDocumentLoaded,
+                  onDocumentError: (_) => setState(() => _loading = false),
+                  builders: PdfViewBuilders<DefaultBuilderOptions>(
+                    options: const DefaultBuilderOptions(),
+                    documentLoaderBuilder: (_) => const Center(
+                      child: CircularProgressIndicator(color: AppTheme.primary),
+                    ),
+                    pageLoaderBuilder: (_) => const Center(
+                      child: CircularProgressIndicator(color: AppTheme.primary),
+                    ),
+                  ),
+                ),
         ),
-        if (_isHizb && _hasAudio)
+        if (!_needsMushafChoice && _isHizb && _hasAudio)
           _AudioBar(
             playing:      isPlaying,
             ready:        isReady,
@@ -468,7 +532,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             onPageNext:   () => _goToPage(_currentPage + 1),
             onLoopToggle: _toggleLoop,
           )
-        else if (_isHizb && !_hasAudio)
+        else if (!_needsMushafChoice && _isHizb && !_hasAudio)
           Container(
             width: double.infinity,
             color: AppTheme.primaryDk,
@@ -518,7 +582,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             icon: const Icon(Icons.refresh_rounded, size: 22),
             onPressed: () {
               setState(() => _loading = true);
-              _pdfCtrl.loadDocument(PdfDocument.openAsset(_assetPath));
+              _pdfCtrl?.loadDocument(PdfDocument.openAsset(_assetPath));
             },
           ),
         ],
@@ -552,6 +616,79 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 }
 
+
+// ══════════════════════════════════════════════════════════════
+// شاشة اختيار نسخة المصحف — تظهر مرة واحدة فقط قبل فتح أول حزب
+class _MushafChoice extends StatelessWidget {
+  final ValueChanged<bool> onChoose; // false = العثماني، true = المدينة
+  const _MushafChoice({required this.onChoose});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Text('اختر نسخة المصحف',
+              style: TextStyle(
+                  fontSize: 18, fontWeight: FontWeight.w700, color: AppTheme.textHigh)),
+          const SizedBox(height: 6),
+          const Text('يمكنك تغيير هذا لاحقاً من الإعدادات',
+              style: TextStyle(fontSize: 12, color: AppTheme.textLow)),
+          const SizedBox(height: 20),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _option(
+                    asset: 'assets/ethman.png',
+                    label: 'مصحف الأثمان',
+                    onTap: () => onChoose(false)),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: _option(
+                    asset: 'assets/medina.png',
+                    label: 'مصحف المدينة',
+                    onTap: () => onChoose(true)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // نفس أسلوب بطاقات الإعدادات: أسفل الصورة فقط (وليس الصفحة كاملة)
+  Widget _option({required String asset, required String label, required VoidCallback onTap}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0xFFE8E4DF)),
+        ),
+        child: Column(
+          children: [
+            SizedBox(
+              height: 110,
+              width: double.infinity,
+              child: Image.asset(asset, fit: BoxFit.cover, alignment: Alignment.bottomCenter),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Text(label,
+                  style: const TextStyle(fontWeight: FontWeight.w700, color: AppTheme.primary)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 // ══════════════════════════════════════════════════════════════
 class _AudioBar extends StatelessWidget {

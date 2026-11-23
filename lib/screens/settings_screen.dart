@@ -21,6 +21,7 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   bool _master = true;
   bool _autoRecite = false;
+  bool _medinaMushaf = false;
   final Map<String, bool> _reminders = {};
   final Map<String, TimeOfDay> _times = {};
   bool _loading = true;
@@ -35,6 +36,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _load() async {
     final master = await NotificationService.masterEnabled();
     final autoRecite = await AppPrefs.autoRecite();
+    final medinaMushaf = await AppPrefs.useMedinaMushaf();
     final enabled = <String, bool>{};
     final times = <String, TimeOfDay>{};
     for (final r in NotificationService.reminders) {
@@ -48,6 +50,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _master     = master;
       _autoRecite = autoRecite;
+      _medinaMushaf = medinaMushaf;
       _reminders..clear()..addAll(enabled);
       _times..clear()..addAll(times);
       _isAdmin    = admin;
@@ -154,6 +157,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     },
                   ),
                 ),
+                const SizedBox(height: 22),
+                _sectionTitle('نسخة المصحف'),
+                const SizedBox(height: 8),
+                _card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _mushafOption(
+                            asset: 'assets/ethman.png',
+                            label: 'مصحف الأثمان',
+                            selected: !_medinaMushaf,
+                            onTap: () => _setMushaf(false),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _mushafOption(
+                            asset: 'assets/medina.png',
+                            label: 'مصحف المدينة',
+                            selected: _medinaMushaf,
+                            onTap: () => _setMushaf(true),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 if (AccountService.isLoggedIn) ...[
                   const SizedBox(height: 22),
                   _sectionTitle('الخصوصية والأمان'),
@@ -228,6 +260,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       value: _master && enabled,
       onChanged: _master ? (v) => _toggleReminder(r.prefKey, v) : null,
+    );
+  }
+
+  Future<void> _setMushaf(bool v) async {
+    setState(() => _medinaMushaf = v);
+    await AppPrefs.setUseMedinaMushaf(v);
+  }
+
+  Widget _mushafOption({
+    required String asset,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? AppTheme.primary : const Color(0xFFE8E4DF),
+            width: selected ? 2 : 1,
+          ),
+        ),
+        child: Column(
+          children: [
+            // نعرض أسفل الصورة فقط (وليس الصفحة كاملة) — بطاقة تعريف مصغّرة بدل الصفحة الطويلة
+            SizedBox(
+              height: 90,
+              width: double.infinity,
+              child: Image.asset(asset, fit: BoxFit.cover, alignment: Alignment.bottomCenter),
+            ),
+            Container(
+              width: double.infinity,
+              color: selected ? AppTheme.primary.withOpacity(0.08) : AppTheme.surface,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(label,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                          color: selected ? AppTheme.primary : AppTheme.textHigh)),
+                  if (selected) ...[
+                    const SizedBox(height: 2),
+                    const Icon(Icons.check_circle_rounded, color: AppTheme.primary, size: 16),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

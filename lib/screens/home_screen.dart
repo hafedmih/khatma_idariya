@@ -23,6 +23,7 @@ import '../services/account_service.dart';
 import '../services/group_service.dart';
 import '../services/audio_download_service.dart';
 import '../services/reading_progress.dart';
+import '../services/app_prefs.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -47,6 +48,8 @@ class _HomeScreenState extends State<HomeScreen> {
   ({int hizb, int page})? _resume; // آخر موضع قراءة غير مكتمل (لاستئنافه)
   RealtimeChannel?     _partChannel;    // بثّ لحظي لعدّاد المشاركين
   Timer?               _partTimer;      // تحديث دوري للعدّاد (يعمل بلا تسجيل دخول)
+  late int             _mounjyatIndex;  // المنجاة المعروضة حالياً في البطاقة (1..5) — تتغيّر بالسحب
+  int                  _mounjyatDir = 1; // اتجاه آخر تنقّل (للرسوم المتحركة عند التبديل)
 
   // لالتقاط صورة الشاشة عند المشاركة
   final GlobalKey _shotKey = GlobalKey();
@@ -59,6 +62,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _mounjyatIndex = _currentMounjyatNum();
     _loadData();
     _loadParticipants();
     _loadReadToday();
@@ -566,36 +570,81 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ── بطاقة المنجيات: صورة السورة الحالية مع فتح PDF عند الضغط ──
+  // ── بطاقة المنجيات: صورة قابلة للسحب (يمين/يسار) لتصفّح المنجيات الخمس، وفتح PDF عند الضغط ──
   Widget _buildMounjyatCard() {
-    final num = _currentMounjyatNum();
-    return GestureDetector(
-      onTap: () => Navigator.push(
-        context,
-        _slide(PdfViewerScreen(
-          title: 'المنجيات',
-          assetPath: 'assets/mounjyat/$num.pdf',
-          audioNumber: AudioConfig.mounjyatOffset + num,
-        )),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: Image.asset(
-          'assets/mounjyat/$num.jpeg',
-          width: double.infinity,
-          fit: BoxFit.cover,
+    void changeBy(int delta) => setState(() {
+          _mounjyatDir   = delta;
+          _mounjyatIndex = ((_mounjyatIndex - 1 + delta) % 5 + 5) % 5 + 1;
+        });
+
+    // سهم بارز خارج البطاقة يوضّح إمكانية السحب — ثابت الاتجاه بصرياً بصرف النظر عن لغة الواجهة
+    Widget arrow(IconData icon, int delta) => IconButton(
+          icon: Icon(icon, color: AppTheme.primary, size: 30),
+          splashRadius: 22,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+          onPressed: () => changeBy(delta),
+        );
+
+    return Row(
+      textDirection: TextDirection.ltr,
+      children: [
+        // يمين الاتجاه القرائي = رجوع، يسار = تقدّم (كزري التنقّل بين صفحات الحزب)
+        arrow(Icons.arrow_circle_left_rounded, 1),
+        Expanded(
+          child: GestureDetector(
+            onTap: () => Navigator.push(
+              context,
+              _slide(_MounjyatSwipeScreen(initialNum: _mounjyatIndex)),
+            ),
+            onHorizontalDragEnd: (details) {
+              final v = details.primaryVelocity ?? 0;
+              if (v.abs() < 100) return;
+              changeBy(v < 0 ? 1 : -1);
+            },
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 360),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                layoutBuilder: (current, previous) =>
+                    Stack(clipBehavior: Clip.hardEdge, children: [...previous, if (current != null) current]),
+                transitionBuilder: (child, animation) {
+                  // الداخلة تدخل من جهة الانتقال؛ الخارجة تكمل خروجها لنفس الجهة (تأثير "دفع" واضح)
+                  final outgoing = animation.status == AnimationStatus.reverse;
+                  final beginOffset = Offset(((outgoing ? -1 : 1) * _mounjyatDir).toDouble(), 0);
+                  final offset = Tween<Offset>(begin: beginOffset, end: Offset.zero).animate(animation);
+                  return ClipRect(
+                    child: SlideTransition(position: offset, child: child),
+                  );
+                },
+                child: Image.asset(
+                  'assets/mounjyat/$_mounjyatIndex.jpeg',
+                  key: ValueKey(_mounjyatIndex),
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ),
+          ),
         ),
-      ),
+        arrow(Icons.arrow_circle_right_rounded, -1),
+      ],
     );
   }
 
   // ── بطاقة سورة الكهف (يوم الجمعة) — قراءة مع تلاوة (61.mp3) ──
   Widget _buildFridayBanner() {
     return GestureDetector(
-      onTap: () => Navigator.push(context, _slide(const PdfViewerScreen(
-          title: 'سورة الكهف',
-          assetPath: 'assets/pdf/kahf.pdf',
-          audioNumber: AudioConfig.kahf))),
+      onTap: () async {
+        final medina = await AppPrefs.useMedinaMushaf();
+        if (!mounted) return;
+        Navigator.push(context, _slide(PdfViewerScreen(
+            title: 'سورة الكهف',
+            assetPath: medina ? 'assets/pdf/Kahf_medina.pdf' : 'assets/pdf/kahf.pdf',
+            audioNumber: AudioConfig.kahf)));
+      },
       child: Container(
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
@@ -1405,6 +1454,62 @@ class _LoadingScreen extends StatelessWidget {
       ),
     ),
   );
+}
+
+// ── شاشة المنجيات: تنقّل بالسحب (يمين/يسار) بين المنجيات الخمس ──
+class _MounjyatSwipeScreen extends StatefulWidget {
+  final int initialNum; // 1..5
+  const _MounjyatSwipeScreen({required this.initialNum});
+  @override
+  State<_MounjyatSwipeScreen> createState() => _MounjyatSwipeScreenState();
+}
+
+class _MounjyatSwipeScreenState extends State<_MounjyatSwipeScreen> {
+  static const _count = 5;
+  late final PageController _pageCtrl;
+  late int _page; // 0-based
+  bool? _medina; // null = جارٍ تحديد نسخة المصحف
+
+  @override
+  void initState() {
+    super.initState();
+    _page = (widget.initialNum - 1).clamp(0, _count - 1);
+    _pageCtrl = PageController(initialPage: _page);
+    AppPrefs.useMedinaMushaf().then((v) {
+      if (mounted) setState(() => _medina = v);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pageCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_medina == null) {
+      return const Scaffold(
+        backgroundColor: AppTheme.background,
+        body: Center(child: CircularProgressIndicator(color: AppTheme.primary)),
+      );
+    }
+    final folder = _medina! ? 'mounjyat_medina' : 'mounjyat';
+    return PageView.builder(
+      controller: _pageCtrl,
+      itemCount: _count,
+      onPageChanged: (i) => setState(() => _page = i),
+      itemBuilder: (context, i) {
+        final num = i + 1;
+        return PdfViewerScreen(
+          key: ValueKey('mounjyat_${folder}_$num'),
+          title: 'المنجيات (${i + 1}/$_count)',
+          assetPath: 'assets/$folder/$num.pdf',
+          audioNumber: AudioConfig.mounjyatOffset + num,
+        );
+      },
+    );
+  }
 }
 
 class _ErrorScreen extends StatelessWidget {

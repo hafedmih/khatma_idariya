@@ -26,7 +26,7 @@ class ThumnTile extends StatelessWidget {
         title: 'الحزب $hizbNumber — الثمن ${thumn.number}',
         youtubeUrl: youtubeUrl,
         hizbLinks: links,
-        initialPage: thumn.number, // كل ثمن = صفحة (8 أثمان = 8 صفحات)
+        thumnNumber: thumn.number, // يُحتسب رقم الصفحة الفعلي نسبةً لعدد صفحات الملف (قد يتجاوز 8)
       ),
     ));
   }
