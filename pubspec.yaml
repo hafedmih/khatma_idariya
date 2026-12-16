@@ -1,7 +1,7 @@
 name: khatma_idariya
 description: الختمة الإدارية — برنامج أهل شنقيط لختم القرآن كل ٢١ يوماً
 publish_to: 'none'
-version: 1.0.13+16
+version: 1.0.14+17
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

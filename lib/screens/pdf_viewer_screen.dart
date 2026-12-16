@@ -9,6 +9,7 @@ import '../theme/app_theme.dart';
 import '../services/links_service.dart';
 import '../services/app_prefs.dart';
 import '../services/audio_download_service.dart';
+import '../services/page_sync.dart';
 import '../services/reading_progress.dart';
 import '../services/youtube_service.dart';
 import '../config/audio_config.dart';
@@ -74,9 +75,16 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   double _dlProgress = 0;
 
   StreamSubscription<Duration>? _posSub;
-  bool _suppressSeekOnce = false;
   List<int> _pageTimes = const [];
-  bool get _hasPageTimes => _pageTimes.isNotEmpty;
+
+  // ── مزامنة الصفحة مع التلاوة (المصحف العثماني فقط، لا مصحف المدينة) ──
+  bool get _syncOn => !_medina && _pageTimes.isNotEmpty;
+  int?   _audioPage;        // الصفحة التي تُتلى حالياً؛ null = لم تبدأ المزامنة بعد
+  int?   _autoPage;         // صفحة نقلب إليها آلياً — لا تُعامَل كتقليب من المستخدم
+  Timer? _autoPageTimer;
+  double?   _seekTarget;    // قفزة جارية: نتجاهل المواضع القديمة حتى تكتمل
+  DateTime? _seekDeadline;
+  bool _swappingSource = false; // أثناء تبديل ملف الصوت يعود الموضع إلى 0 مؤقتاً
 
   // ── YouTube WebView خفي — بديل شفّاف عند تعذّر Supabase ──
   WebViewController? _ytCtrl;
@@ -93,18 +101,17 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     105: 'https://youtu.be/P0IfHTtGrlI',
   };
 
-  int _secForPage(int page) {
-    if (page <= 1) return 0;
-    final idx = page - 2;
-    return (idx >= 0 && idx < _pageTimes.length) ? _pageTimes[idx] : -1;
+  Future<void> _loadPageTimes() async {
+    final raw = await _fetchPageTimes();
+    _pageTimes = PageSync.normalize(_track, raw);
   }
 
-  Future<void> _loadPageTimes() async {
-    _pageTimes = widget.hizbLinks?.pageTimes ?? const [];
-    if (_pageTimes.isNotEmpty) return;
+  Future<List<int>> _fetchPageTimes() async {
+    final fromLinks = widget.hizbLinks?.pageTimes ?? const <int>[];
+    if (fromLinks.isNotEmpty) return fromLinks;
 
-    _pageTimes = await AudioDownloadService.cachedPageTimes(_track);
-    if (_pageTimes.isNotEmpty) return;
+    final cached = await AudioDownloadService.cachedPageTimes(_track);
+    if (cached.isNotEmpty) return cached;
 
     try {
       final m = await Supabase.instance.client
@@ -114,12 +121,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
           .maybeSingle()
           .timeout(const Duration(seconds: 6));
       if (m != null && m['page_times'] != null) {
-        _pageTimes = (m['page_times'] as List).map((e) => (e as num).toInt()).toList();
-        if (_downloaded && _pageTimes.isNotEmpty) {
-          await AudioDownloadService.savePageTimes(_track, _pageTimes);
-        }
+        final times = (m['page_times'] as List).map((e) => (e as num).toInt()).toList();
+        if (_downloaded) await AudioDownloadService.savePageTimes(_track, times);
+        return times;
       }
     } catch (_) {}
+    return const [];
   }
 
   @override
@@ -162,6 +169,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   int _resolveThumnPage(int pageCount) {
     final t = widget.thumnNumber;
     if (t == null) return widget.initialPage;
+    if (!_medina) {
+      return PageSync.othmaniPageOfThumn(widget.hizbNumber, t).clamp(1, pageCount);
+    }
     final page = ((t - 1) * pageCount / 8).floor() + 1;
     return page.clamp(1, pageCount);
   }
@@ -171,13 +181,18 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       _pageCount = doc.pagesCount;
       _loading   = false;
     });
-    if (widget.thumnNumber == null) return;
-    final target = _resolveThumnPage(doc.pagesCount);
-    if (target == _currentPage) return;
+    final target = widget.thumnNumber == null
+        ? _currentPage
+        : _resolveThumnPage(doc.pagesCount);
+    if (target == _currentPage) {
+      _startSync();
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _pdfCtrl?.jumpToPage(target);
       setState(() => _currentPage = target);
+      _startSync();
     });
   }
 
@@ -188,21 +203,58 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     _loadPdfController();
   }
 
-  void _onPosition(Duration pos) {
-    if (!_hasPageTimes || !_player.playing) return;
-    final curStart  = _secForPage(_currentPage);
-    final nextStart = _secForPage(_currentPage + 1);
-    final hasNext   = nextStart > curStart;
-    final secs      = pos.inSeconds;
+  // تبدأ المزامنة حين يجهز الصوت والملف معاً: ننقل التلاوة إلى الصفحة المفتوحة
+  void _startSync() {
+    if (!_syncOn || !_audioReady || _pageCount == 0 || _audioPage != null) return;
+    _audioPage = _currentPage;
+    if (_currentPage > 1) _seekToPage(_currentPage);
+  }
+
+  void _seekToPage(int page) {
+    final start = PageSync.startOf(_pageTimes, page);
+    if (start == null) return;
+    _audioPage    = page;
+    _seekTarget   = start.toDouble();
+    _seekDeadline = DateTime.now().add(const Duration(seconds: 6));
+    if (_ytCtrl != null) {
+      _ytCtrl!.runJavaScript('window.kSeek && window.kSeek($start)');
+    } else {
+      _player.seek(Duration(seconds: start));
+    }
+  }
+
+  // موضع التلاوة بالثواني — من just_audio أو من يوتيوب
+  void _onPosition(double secs) {
+    if (!mounted || !_syncOn || _swappingSource || _audioPage == null) return;
+
+    final target = _seekTarget;
+    if (target != null) {
+      final arrived = (secs - target).abs() < 3;
+      if (!arrived && DateTime.now().isBefore(_seekDeadline!)) return;
+      _seekTarget = null;
+    }
+
+    var page = PageSync.pageAt(_pageTimes, secs + 0.3);
+    if (_pageCount > 0 && page > _pageCount) page = _pageCount;
+
     if (_looping) {
-      if (hasNext && secs >= nextStart - 1) {
-        _player.seek(Duration(seconds: curStart));
-      }
+      if (page != _currentPage) _seekToPage(_currentPage);
       return;
     }
-    if (hasNext && secs >= nextStart && !_suppressSeekOnce) {
-      _suppressSeekOnce = true;
-      _goToPage(_currentPage + 1);
+    // نقلب فقط عند عبور حدّ صفحة، فلا نُعيد المستخدم من صفحة بلا وقت معروف
+    if (page == _audioPage) return;
+    _audioPage = page;
+    if (page != _currentPage) _autoTurnTo(page);
+  }
+
+  void _autoTurnTo(int page) {
+    _autoPage = page;
+    _autoPageTimer?.cancel();
+    _autoPageTimer = Timer(const Duration(milliseconds: 800), () => _autoPage = null);
+    if ((page - _currentPage).abs() == 1) {
+      _goToPage(page);
+    } else {
+      _pdfCtrl?.jumpToPage(page);
     }
   }
 
@@ -235,7 +287,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     // إن نجح الملف المحلي أو Supabase → شغّل مباشرة
     if (_hasAudio) {
       _audioReady = true;
-      _posSub = _player.positionStream.listen(_onPosition);
+      _posSub = _player.positionStream
+          .listen((p) => _onPosition(p.inMilliseconds / 1000));
+      _startSync();
       if (_autoRecite) _player.play();
       if (mounted) setState(() {});
       return;
@@ -325,6 +379,23 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
               vid.muted = false; vid.volume = 1;
             }
           }, 800);
+          // ── المزامنة: قفز مؤجَّل حتى ينتهي الإعلان، وإرسال الموضع ──
+          var pending = null, last = -1;
+          function adOn() { return !!document.querySelector('.ad-showing'); }
+          function applySeek() {
+            var vid = document.querySelector('video');
+            if (pending === null || !vid || adOn() || vid.readyState < 1) return;
+            vid.currentTime = pending;
+            pending = null;
+          }
+          window.kSeek = function(t) { pending = t; applySeek(); };
+          setInterval(function() {
+            applySeek();
+            var vid = document.querySelector('video');
+            if (pending !== null || !vid || adOn() || vid.currentTime === last) return;
+            last = vid.currentTime;
+            FlutterYT.postMessage('t:' + last);
+          }, 250);
           v.play()
             .then(function(){ FlutterYT.postMessage('ready'); })
             .catch(function(){ FlutterYT.postMessage('ready'); });
@@ -336,6 +407,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   void _onYtMessage(JavaScriptMessage msg) {
     if (!mounted) return;
+    if (msg.message.startsWith('t:')) {
+      final secs = double.tryParse(msg.message.substring(2));
+      if (secs != null) _onPosition(secs);
+      return;
+    }
     switch (msg.message) {
       case 'ready':
         setState(() { _ytReady = true; _audioReady = true; });
@@ -343,6 +419,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         if (!_autoRecite) {
           _ytCtrl?.runJavaScript("document.querySelector('video')?.pause()");
         }
+        _startSync();
         break;
       case 'playing':
         setState(() => _ytPlaying = true);
@@ -411,11 +488,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         ReadingProgress.save(widget.hizbNumber, page);
       }
     }
-    if (_suppressSeekOnce) { _suppressSeekOnce = false; return; }
-    if (_hasPageTimes && _hasAudio && _ytCtrl == null) {
-      final t = _secForPage(page);
-      if (t >= 0) _player.seek(Duration(seconds: t));
+    // تقليب آلي تبعاً للتلاوة: لا نُعيد تقديم الصوت
+    if (_autoPage != null) {
+      if (page == _autoPage) _autoPage = null;
+      return;
     }
+    if (_syncOn && _hasAudio && _audioPage != null) _seekToPage(page);
   }
 
   // ── تنزيل / حذف ────────────────────────────────────────
@@ -427,8 +505,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     if (!mounted) return;
     setState(() { _downloading = false; _downloaded = ok; });
     if (ok) {
-      if (_pageTimes.isEmpty) await _loadPageTimes();
-      await AudioDownloadService.savePageTimes(_track, _pageTimes);
+      await AudioDownloadService.savePageTimes(_track, await _fetchPageTimes());
+      _swappingSource = true;
       try {
         final pos = _player.position;
         final wasPlaying = _player.playing;
@@ -438,6 +516,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         if (_looping) await _player.setLoopMode(LoopMode.one);
         if (wasPlaying) _player.play();
       } catch (_) {}
+      _swappingSource = false;
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('تم التنزيل — يعمل الآن دون إنترنت')));
     } else {
@@ -466,6 +546,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     await AudioDownloadService.delete(_track);
     if (!mounted) return;
     setState(() => _downloaded = false);
+    _swappingSource = true;
     try {
       final pos = _player.position;
       final wasPlaying = _player.playing;
@@ -474,6 +555,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       if (_looping) await _player.setLoopMode(LoopMode.one);
       if (wasPlaying) _player.play();
     } catch (_) {}
+    _swappingSource = false;
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('تم حذف التلاوة المنزّلة')));
   }
@@ -481,6 +564,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   @override
   void dispose() {
     _posSub?.cancel();
+    _autoPageTimer?.cancel();
     _player.dispose();
     _pdfCtrl?.dispose();
     super.dispose();
